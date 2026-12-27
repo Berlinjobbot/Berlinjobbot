@@ -1,4 +1,6 @@
 import os
+import json
+import base64
 import requests
 from datetime import datetime
 from xml.sax.saxutils import escape
@@ -22,6 +24,50 @@ QUERIES = [
     "Online Handel",
 ]
 
+EXCLUDE_ANY = [
+    "praktikum", "praktikant", "ausbildung", "auszubildend",
+    "mathe", "mathematik", "deutsch", "englisch", "sport", "musik", "kunst",
+    "physik", "chemie", "biologie", "informatik",
+    "legal counsel", "telefon-marketing", "privatkundenberater", "geschäftskundenberater",
+    "hausverwaltung", "kaufmann für büromanagement",
+    "technische kundenbetreuung", "monteur", "installateur", "klempner", "heizung",
+    "physiotherapeut"
+]
+
+ACCOUNTING_EXCLUDE = [
+    "buchhalter", "bilanzbuchhalter", "lohnbuchhalter",
+    "finanzbuchhalter", "immobilienbuchhalter", "weg-buchhalter",
+    "steuerfachangestellte"
+]
+
+BANK_CHECK_TITLES = [
+    "bankkauffrau", "bankkaufmann", "payroll",
+    "rechnungswesen", "forderungsmanagement"
+]
+
+BANK_REQUIRED_WORDS = [
+    "voraussetzung", "zwingend", "erforderlich", "notwendig", "abgeschlossene ausbildung"
+]
+
+
+def fetch_detail_text(ref):
+    b64 = base64.b64encode(ref.encode("utf-8")).decode("utf-8")
+    for ep in ["v4/app/jobs", "v2/jobdetails", "v4/jobdetails"]:
+        url = f"{BASE}/{ep}/{b64}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=30)
+            if r.status_code == 200:
+                d = r.json()
+                txt = ""
+                if isinstance(d, dict):
+                    txt = (d.get("stellenangebotsBeschreibung") or "") + " " + (d.get("beschreibung") or "")
+                    if not txt.strip():
+                        txt = json.dumps(d, ensure_ascii=False)
+                return txt.lower()
+        except Exception as e:
+            print("DETAIL ERR", ep, ref, e)
+    return ""
+
 
 def fetch_jobs():
     all_jobs = []
@@ -32,7 +78,7 @@ def fetch_jobs():
             "was": q,
             "wo": "Berlin",
             "umkreis": 25,
-            "size": 25,
+            "size": 50,
             "page": 1,
             "angebotsart": 1,
         }
@@ -44,10 +90,9 @@ def fetch_jobs():
                 if r.status_code == 200:
                     data = r.json()
                     items = data.get("ergebnisliste") or data.get("stellenangebote") or []
-                    print("  ITEMS", len(items))
                     for it in items:
                         ref = it.get("refnr") or it.get("referenznummer") or it.get("hashId") or ""
-                        if ref in seen:
+                        if not ref or ref in seen:
                             continue
                         seen.add(ref)
                         title = it.get("titel") or it.get("stellenangebotsTitel") or ""
@@ -56,6 +101,7 @@ def fetch_jobs():
                         if isinstance(it.get("arbeitsort"), dict):
                             loc = it["arbeitsort"].get("ort") or "Berlin"
                         all_jobs.append({
+                            "ref": ref,
                             "title": title,
                             "company": company,
                             "location": loc,
@@ -65,8 +111,28 @@ def fetch_jobs():
                     break
             except Exception as e:
                 print("ERR", q, ep, e)
-
     return all_jobs
+
+
+def is_excluded(job):
+    title_l = job["title"].lower()
+
+    for w in EXCLUDE_ANY:
+        if w in title_l:
+            return True, f"titolo contiene '{w}'"
+
+    if any(w in title_l for w in ACCOUNTING_EXCLUDE):
+        if "zahlungsverkehr" not in title_l and "payment" not in title_l:
+            return True, "contabilità pura senza Zahlungsverkehr/Payment"
+
+    if any(k in title_l for k in BANK_CHECK_TITLES):
+        desc_l = fetch_detail_text(job["ref"])
+        has_bank_edu = ("bankkauffrau" in desc_l) or ("bankkaufmann" in desc_l)
+        has_req = any(r in desc_l for r in BANK_REQUIRED_WORDS)
+        if has_bank_edu and has_req:
+            return True, "descrizione richiede formazione Bankkaufmann"
+
+    return False, ""
 
 
 def build_pdf(jobs, path):
@@ -76,11 +142,11 @@ def build_pdf(jobs, path):
     styles = getSampleStyleSheet()
     small = ParagraphStyle("small", parent=styles["Normal"], fontSize=8, leading=10)
     story = [
-        Paragraph("Test Arbeitsagentur mirato - " + datetime.now().strftime("%d.%m.%Y"), styles["Title"]),
-        Paragraph("Totale annunci trovati: " + str(len(jobs)), styles["Normal"]),
+        Paragraph("Arbeitsagentur filtrato - " + datetime.now().strftime("%d.%m.%Y"), styles["Title"]),
+        Paragraph("Totale annunci dopo filtri: " + str(len(jobs)), styles["Normal"]),
         Spacer(1, 6*mm)
     ]
-    for j in jobs[:60]:
+    for j in jobs[:80]:
         story.append(Paragraph("<b>" + escape(j["title"] or "(senza titolo)") + "</b>", small))
         story.append(Paragraph("Azienda: " + escape(j["company"] or "-") + " | Ricerca: " + escape(j["query"]), small))
         story.append(Paragraph("Luogo: " + escape(j["location"] or "-"), small))
@@ -102,11 +168,23 @@ def tg_send_doc(path, caption):
 
 def main():
     jobs = fetch_jobs()
-    if jobs:
-        build_pdf(jobs, "report.pdf")
-        tg_send_doc("report.pdf", f"Arbeitsagentur mirato: {len(jobs)} annunci")
+    print("Total fetched:", len(jobs))
+
+    kept = []
+    for j in jobs:
+        excl, reason = is_excluded(j)
+        if excl:
+            print("ESCLUSO:", j["title"], "->", reason)
+            continue
+        kept.append(j)
+
+    print("Total kept:", len(kept))
+
+    if kept:
+        build_pdf(kept, "report.pdf")
+        tg_send_doc("report.pdf", f"Arbeitsagentur filtrato: {len(kept)} annunci")
     else:
-        tg_send("Arbeitsagentur mirato: nessun annuncio trovato.")
+        tg_send("Arbeitsagentur filtrato: nessun annuncio trovato.")
 
 
 if __name__ == "__main__":
