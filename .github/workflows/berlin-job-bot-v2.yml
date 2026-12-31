@@ -1,0 +1,70 @@
+name: Berlin Job Bot 2.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      send_telegram:
+        description: "Invia PDF su Telegram"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: berlin-job-bot-v2
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: python -m pip install -r jobbot_v2/requirements.txt
+
+      - name: Tests
+        run: python -m unittest discover -s jobbot_v2/tests -v
+
+      - name: Restore history
+        uses: actions/cache/restore@v4
+        with:
+          path: jobbot_v2/state
+          key: berlin-job-v2-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            berlin-job-v2-state-
+
+      - name: Run
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
+          SEND: ${{ github.event_name == 'schedule' || inputs.send_telegram }}
+        run: |
+          if [ "$SEND" = "true" ]; then
+            python -m jobbot_v2.main --send
+          else
+            python -m jobbot_v2.main
+          fi
+
+      - name: Save history after confirmed send
+        if: success() && (github.event_name == 'schedule' || inputs.send_telegram)
+        uses: actions/cache/save@v4
+        with:
+          path: jobbot_v2/state
+          key: berlin-job-v2-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Downloadable report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: berlin-job-report-v2
+          path: jobbot_v2/output/
+          if-no-files-found: warn
+          retention-days: 7
