@@ -40,7 +40,9 @@ AA_QUERIES = [
     "Kundenbetreuung", "Zahlungsverkehr", "Complaints", "Operations",
     "Lehrer Geschichte", "Lehrer Politik", "Lehrer Italienisch",
     "Quereinstieg Lehrer", "Sachbearbeiter Ministerium",
-    "Online Handel", "SEO Texter", "Photovoltaik"
+    "Online Handel", "SEO Texter", "Photovoltaik",
+    "Italienisch", "Kundenservice", "Customer Service", "Customer Support",
+    "Sachbearbeiter", "Knowledge Management"
 ]
 
 # --- Filtri sul titolo ---
@@ -83,6 +85,28 @@ SCORE_KEYWORDS = {
 }
 
 
+# Ruoli da scartare in base al titolo (regex)
+EXCLUDE_TITLE_REGEX = [
+    r"engineer", r"developer", r"software", r"\btax\b", r"steuer", r"audit",
+    r"\bhead\b", r"director", r"communications?\b", r"kommunikation",
+    r"working student", r"werkstudent", r"elektr(oniker|ofach)", r"accountant",
+    r"übersetz", r"translator", r"\b(en|de)\s*[-/>]\s*(de|en)\b",
+]
+
+# Punti extra se il ruolo giusto è nel titolo
+TITLE_BONUS = {
+    r"customer (service|support|care|success)": 35, r"kundenservice|kundenbetreu": 35,
+    r"complaint|beschwerde|reklamation": 30, r"sachbearbeit": 25,
+    r"lehrer|lehrkraft": 30, r"knowledge": 20,
+}
+
+
+def has_word(kw, text):
+    """Cerca kw a inizio parola; le sigle brevi devono essere parole intere."""
+    end = r"\b" if len(kw) <= 4 else ""
+    return re.search(r"\b" + re.escape(kw) + end, text) is not None
+
+
 def clean_html(raw):
     if not raw:
         return ""
@@ -113,6 +137,9 @@ def title_exclusion_reason(title):
     for w in EXCLUDE_TITLE_ANY:
         if w in tl:
             return f"titolo contiene '{w}'"
+    for pattern in EXCLUDE_TITLE_REGEX:
+        if re.search(pattern, tl):
+            return f"ruolo fuori profilo ({pattern})"
     if any(w in tl for w in TEACHING_WORDS):
         has_allowed = any(s in tl for s in ALLOWED_SUBJECTS) or "quereinstieg" in tl or "seiteneinstieg" in tl
         has_wrong = any(s in tl for s in WRONG_SUBJECTS)
@@ -131,28 +158,28 @@ def compute_score(title, desc_text, hourly):
     score = 0
     hits = []
     for kw, weight in SCORE_KEYWORDS.items():
-        if kw in text:
+        if has_word(kw, text):
             score += weight
             hits.append(kw)
 
     areas = 0
-    if any(k in text for k in ["kundenbetreuung", "b2b", "kundenservice", "2. level", "2nd level", "customer service", "customer care", "complaint"]):
+    if any(has_word(k, text) for k in ["kundenbetreuung", "b2b", "kundenservice", "2. level", "2nd level", "customer service", "customer care", "complaint"]):
         areas += 1
-    if any(k in text for k in ["zahlungsverkehr", "payment", "backoffice", "sachbearbeiter", "operations", "kyc"]):
+    if any(has_word(k, text) for k in ["zahlungsverkehr", "payment", "backoffice", "sachbearbeiter", "operations", "kyc"]):
         areas += 1
-    if any(k in text for k in ["seo", "html", "übersetzer", "translation", "online handel", "e-commerce", "ecommerce", "content"]):
+    if any(has_word(k, text) for k in ["seo", "html", "übersetzer", "translation", "online handel", "e-commerce", "ecommerce", "content"]):
         areas += 1
-    if any(k in text for k in ["geschichte", "politik", "italienisch", "italiano", "quereinstieg", "ministerium", "senatsverwaltung", "bildung"]):
+    if any(has_word(k, text) for k in ["geschichte", "politik", "italienisch", "italiano", "quereinstieg", "ministerium", "senatsverwaltung", "bildung"]):
         areas += 1
     if areas >= 2:
         score += 15
     if areas >= 3:
         score += 10
-    if any(k in text for k in ["italienisch", "italiano", "spanisch", "español", "englisch", "english"]):
+    if any(has_word(k, text) for k in ["italienisch", "italiano", "spanisch", "español", "englisch", "english"]):
         score += 8
-    if any(k in text for k in ["quereinstieg", "seiteneinstieg", "direkteinstieg", "ohne referendariat"]):
+    if any(has_word(k, text) for k in ["quereinstieg", "seiteneinstieg", "direkteinstieg", "ohne referendariat"]):
         score += 15
-    if any(k in text for k in ["hybrid", "homeoffice", "mobiles arbeiten", "remote"]):
+    if any(has_word(k, text) for k in ["hybrid", "homeoffice", "mobiles arbeiten", "remote"]):
         score += 8
     if "call center" in text or "callcenter" in text:
         score -= 10
@@ -163,6 +190,11 @@ def compute_score(title, desc_text, hourly):
             score += 20
         elif hourly >= SALARY_FILTER_MIN:
             score += 10
+    # il testo generico pesa poco, il titolo pesa molto
+    score = score // 2
+    for pattern, bonus in TITLE_BONUS.items():
+        if re.search(pattern, (title or "").lower()):
+            score += bonus
     score = max(0, min(100, score))
     return score, list(dict.fromkeys(hits))[:8]
 
@@ -288,7 +320,7 @@ def fetch_arbeitsagentur():
     out = []
     seen = set()
     for q in AA_QUERIES:
-        params = {"was": q, "wo": "Berlin", "umkreis": 25, "size": 25, "page": 1, "angebotsart": 1}
+        params = {"was": q, "wo": "Berlin", "umkreis": 25, "size": 50, "page": 1, "angebotsart": 1}
         for ep in ["v6/jobs", "v4/jobs"]:
             try:
                 r = requests.get(f"{AA_BASE}/{ep}", headers=AA_HEADERS, params=params, timeout=40)
@@ -404,7 +436,7 @@ def main():
             continue
 
         desc = j.get("description") or ""
-        if not desc and j["source"] == "Arbeitsagentur" and idx < 90:
+        if not desc and j["source"] == "Arbeitsagentur" and idx < 600:
             desc = fetch_aa_detail(j.get("ref"), j.get("hash"))
             j["description"] = desc
 
@@ -427,8 +459,8 @@ def main():
         kept.append(j)
 
     kept.sort(key=lambda x: x["score"], reverse=True)
-    high = [j for j in kept if j["score"] >= 55]
-    low = [j for j in kept if j["score"] < 55]
+    high = [j for j in kept if j["score"] >= 35]
+    low = [j for j in kept if j["score"] < 35]
     print("Kept:", len(kept), "High:", len(high), "Low:", len(low))
 
     if kept:
