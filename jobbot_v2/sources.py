@@ -1,3 +1,4 @@
+
 """Public ATS feeds and the existing Arbeitsagentur connector. No scraping of gated sites."""
 import base64
 import html
@@ -77,7 +78,6 @@ def fetch_board(source,slug):
                 if x.get("isListed") is False: continue
                 locs=[x.get("location") or ""]+[v.get("location","") if isinstance(v,dict) else str(v) for v in x.get("secondaryLocations",[])]
                 comp=x.get("compensation") or {}
-                # Only summary text with explicit pay basis; do not treat equity/OTE as base salary.
                 salary=comp.get("compensationTierSummary","") if isinstance(comp,dict) else ""
                 out.append(job(x.get("title"),slug,", ".join(filter(None,locs)),x.get("descriptionHtml") or x.get("descriptionPlain"),x.get("jobUrl"),label,x.get("id"),employment=x.get("employmentType",""),workplace=x.get("workplaceType") or ("remote" if x.get("isRemote") else ""),salary_text=salary))
         elif source=="personio":
@@ -96,69 +96,152 @@ def fetch_board(source,slug):
     except Exception as e:
         return [],{"source":label,"status":type(e).__name__,"count":0}
 
+def aa_location(data):
+    parts=[]
+    def visit(value):
+        if isinstance(value,str):
+            if value.strip(): parts.append(value.strip())
+        elif isinstance(value,list):
+            for item in value: visit(item)
+        elif isinstance(value,dict):
+            if isinstance(value.get("adresse"),dict):
+                visit(value["adresse"])
+            else:
+                city=value.get("ort") or value.get("stadt") or value.get("ortsname")
+                region=value.get("region")
+                if not city and isinstance(region,str) and norm(region)=="berlin":
+                    city=region
+                postal=value.get("plz") or value.get("postleitzahl")
+                if city:
+                    text=" ".join(str(x) for x in (postal,city) if x).strip()
+                    if text: parts.append(text)
+    for k in ("stellenlokationen","arbeitsort","arbeitsorte"):
+        if k in data: visit(data[k])
+    return ", ".join(dict.fromkeys(parts))
+
+def aa_metadata(data):
+    employment=[]
+    if data.get("arbeitszeitVollzeit") is True: employment.append("Vollzeit")
+    if data.get("arbeitszeitTeilzeit") is True: employment.append("Teilzeit")
+    contract=data.get("vertragsdauer")
+    if isinstance(contract,str) and contract.strip(): employment.append(contract.strip())
+    workplace="Homeoffice möglich" if data.get("homeofficemoeglich") is True else ""
+    salary=data.get("gehalt")
+    return {"employment":"; ".join(employment),"workplace":workplace,
+            "salary_text":salary.strip() if isinstance(salary,str) else ""}
+
 def aa_page(q,page,size,ep):
     p={"was":q,"wo":"Berlin","umkreis":0,"size":size,"page":page,"angebotsart":1}
     d=get_json(f"{AA_BASE}/{ep}",params=p,headers=AA_HEADERS)
+    if not isinstance(d,dict): raise ValueError("schema AA mancante")
     items=d.get("ergebnisliste",d.get("stellenangebote"))
+    if items is None and str(d.get("maxErgebnisse"))=="0": return []
     if not isinstance(items,list): raise ValueError("schema AA mancante")
     return items
 
-def fetch_aa_detail(ref,hash_id=""):
-    # Preserve the existing connector's fallback behavior, but never score raw JSON.
+def fetch_aa_payload(ref,hash_id=""):
     raw=ref or hash_id
-    if not raw: return ""
+    if not raw: return {}
     enc=base64.b64encode(raw.encode()).decode()
-    for path in (f"v4/app/jobs/{quote(enc,safe='')}",f"v4/jobdetails/{quote(enc,safe='')}",f"v4/app/jobs/{quote(raw,safe='')}"):
+    token=quote(enc,safe="")
+    paths=(
+        f"v4/jobdetails/{token}",
+        f"v3/jobdetails/{token}",
+        f"v4/app/jobs/{token}",
+        f"v4/app/jobs/{quote(raw,safe='')}"
+    )
+    for path in paths:
         try:
             d=get_json(f"{AA_BASE}/{path}",headers=AA_HEADERS,timeout=8,retries=0)
             if isinstance(d,dict):
-                for container in [d, d.get("stellenangebot"), d.get("stellenangebotsDetails")]:
+                for container in [d,d.get("stellenangebot"),d.get("stellenangebotsDetails")]:
                     if isinstance(container,dict):
-                        for key in ("stellenangebotsBeschreibung","beschreibung"):
+                        for key in ("stellenangebotsBeschreibung","stellenbeschreibung","beschreibung"):
                             v=container.get(key)
-                            if isinstance(v,str) and v.strip(): return clean(v)
+                            if isinstance(v,str) and v.strip():
+                                return container
         except Exception: continue
-    return ""
+    return {}
+
+def fetch_aa_detail(ref,hash_id=""):
+    d=fetch_aa_payload(ref,hash_id)
+    return clean(d.get("stellenangebotsBeschreibung") or d.get("stellenbeschreibung") or d.get("beschreibung") or "")
+
+def aa_enrich(j):
+    d=fetch_aa_payload(j["ref"],j.get("hash",""))
+    if not d: return j
+    desc=clean(d.get("stellenangebotsBeschreibung") or d.get("stellenbeschreibung") or d.get("beschreibung") or "")
+    if d.get("istArbeitnehmerUeberlassung") is True:
+        desc += "\nArbeitnehmerüberlassung."
+    j["description"]=desc
+    j["aa_detail_loaded"]=True
+    loc=aa_location(d)
+    if loc: j["location"]=loc
+    for k,v in aa_metadata(d).items():
+        if v: j[k]=v
+    return j
 
 def fetch_aa(cfg):
     raw={}; status=[]
     size=cfg["size"]; max_pages=cfg["pages_per_query"]
-    ep=None; failures=0
+    ep=None
     for q in cfg["queries"]:
         count=0; error=None
-        if failures>=3:
-            status.append({"source":f"AA:{q}","status":"saltata: 3 errori consecutivi","count":0})
-            continue
         for page in range(1,max_pages+1):
             items=None
-            for candidate in ([ep] if ep else ["v6/jobs","v4/jobs"]):
+            candidates=list(dict.fromkeys(([ep] if ep else [])+["v6/jobs","v4/app/jobs","v4/jobs"]))
+            for candidate in candidates:
                 try:
                     items=aa_page(q,page,size,candidate); ep=candidate; break
-                except Exception as e: error=type(e).__name__
+                except HTTPError as e: error=f"HTTP {e.code}"
+                except Exception as e: error=f"{type(e).__name__}: {e}"
             if items is None: break
             error=None
             for x in items:
+                if not isinstance(x,dict): continue
                 ref=x.get("refnr") or x.get("referenznummer")
                 if not ref: continue
-                loc=x.get("arbeitsort") or {}
-                if isinstance(loc,dict): loc=" ".join(str(loc.get(k) or "") for k in ("plz","ort")).strip()
+                ref=str(ref)
+                loc=aa_location(x)
                 title=x.get("titel") or x.get("stellenangebotsTitel")
-                raw.setdefault(ref,job(title,x.get("arbeitgeber") or x.get("firma"),loc,"",f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}","Arbeitsagentur",ref,hash=x.get("hashId") or ""))
+                j=job(title,x.get("arbeitgeber") or x.get("firma"),loc,"",f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}","Arbeitsagentur",ref,hash=x.get("hashId") or "",**aa_metadata(x))
+                if x.get("istArbeitnehmerUeberlassung") is True:
+                    j["description"]="Arbeitnehmerüberlassung."
+                if ref not in raw or (not raw[ref]["location"] and loc):
+                    raw[ref]=j
             count+=len(items)
             if len(items)<size: break
             time.sleep(.15)
         status.append({"source":f"AA:{q}","status":"ok" if not error else ("parziale "+error if count else error),"count":count})
-        failures=failures+1 if error else 0
-    # Prioritize actual matching titles, before spending detail requests.
-    eligible=[j for j in raw.values() if location_status(j)!="exclude" and not any(match(p,norm(j["title"])) for _,p in TITLE_BLOCKS)]
-    eligible.sort(key=lambda j:max([pts for _,p,pts in ROLES if match(p,norm(j["title"]))]+[0]),reverse=True)
-    targets=eligible[:cfg["details_limit"]]
+    eligible=[j for j in raw.values()
+              if (not j["location"] or location_status(j)!="exclude")
+              and j["description"]!="Arbeitnehmerüberlassung."
+              and not any(match(p,norm(j["title"])) for _,p in TITLE_BLOCKS)]
+    known=sorted((j for j in eligible if j["location"]),key=lambda j:max([pts for _,p,pts in ROLES if match(p,norm(j["title"]))]+[0]),reverse=True)
+    unknown=sorted((j for j in eligible if not j["location"]),key=lambda j:max([pts for _,p,pts in ROLES if match(p,norm(j["title"]))]+[0]),reverse=True)
+    buckets={}
+    for j in known:
+        roles=[(pts,name) for name,p,pts in ROLES if match(p,norm(j["title"]))]
+        key=max(roles)[1] if roles else "Altro"
+        buckets.setdefault(key,[]).append(j)
+    limit=max(0,int(cfg["details_limit"]))
+    reserve=min(len(unknown),max(0,limit//10)) if known else min(len(unknown),limit)
+    targets=[]; known_limit=limit-reserve
+    while len(targets)<known_limit and any(buckets.values()):
+        for group in buckets.values():
+            if group and len(targets)<known_limit: targets.append(group.pop(0))
+    targets+=unknown[:max(0,limit-len(targets))]
     if targets:
-        def enrich(j):
-            j["description"]=fetch_aa_detail(j["ref"],j.get("hash")); return j
         with ThreadPoolExecutor(max_workers=5) as pool:
-            list(pool.map(enrich,targets))
-    status.append({"source":"AA: dettagli","status":"ok" if all(j["description"] for j in targets) else "parziale","count":sum(bool(j["description"]) for j in targets),"attempted":len(targets),"eligible":len(eligible)})
+            list(pool.map(aa_enrich,targets))
+    completed=sum(bool(j.get("aa_detail_loaded")) for j in targets)
+    missing_after=sum(not j["location"] for j in raw.values())
+    detail_status="ok" if targets and completed==len(targets) else "parziale"
+    if not targets: detail_status="nessun dettaglio tentato" if raw else "nessun risultato"
+    status.append({"source":"AA: dettagli","status":detail_status,"count":completed,"attempted":len(targets),"eligible":len(eligible),
+        "unique_results":len(raw),"locations_missing_after_details":missing_after,
+        "locations_berlin_or_remote":sum(location_status(j)!="exclude" for j in raw.values()),
+        "eligible_known_location":len(known),"eligible_unknown_location":len(unknown)})
     return list(raw.values()),status
 
 def fetch_all(companies,cfg):
