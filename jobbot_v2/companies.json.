@@ -1,0 +1,26 @@
+{
+  "greenhouse": [
+    "raisin", "n26", "sumup", "solarisbank",
+    "solaris", "traderepublic", "trade-republic",
+    "mambu", "contentful", "deliveryhero",
+    "zalando", "hellofresh", "personio",
+    "wefox", "grover", "taxfix", "clark", "bitpanda"
+  ],
+  "lever": [
+    "qonto", "tide", "bitpanda",
+    "finleap", "solaris", "raisin"
+  ],
+  "ashby": [
+    "trade-republic", "traderepublic",
+    "raisin", "n26", "moss", "leapsome"
+  ],
+  "personio": [
+    "raisin.jobs.personio.de",
+    "solarisbank.jobs.personio.de",
+    "finleap.jobs.personio.de",
+    "bitpanda.jobs.personio.de",
+    "taxfix.jobs.personio.de",
+    "bettermarks.jobs.personio.de",
+    "qwist.jobs.personio.com"
+  ]
+}
