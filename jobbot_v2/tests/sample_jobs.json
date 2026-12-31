@@ -1,0 +1,18 @@
+[
+  {
+    "title": "Customer Support Specialist",
+    "company": "Esempio Fintech",
+    "location": "Berlin",
+    "description": "Hybrid. CRM, Ticketing, Zahlungsprüfung. 23 EUR/h.",
+    "url": "https://example.com/fixture/support",
+    "source": "SIMULAZIONE"
+  },
+  {
+    "title": "Customer Success Manager",
+    "company": "Esempio Sales",
+    "location": "Berlin",
+    "description": "Upselling und Neukundenakquise.",
+    "url": "https://example.com/fixture/sales",
+    "source": "SIMULAZIONE"
+  }
+]
